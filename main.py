@@ -736,7 +736,35 @@ def scan_exchange(name, factory):
         except Exception:
             pass
 
-    log(
+    log(    for direction in ("LONG", "SHORT"):
+        ranked = sorted(
+            diagnostics[direction],
+            key=lambda item: item["score"],
+            reverse=True
+        )[:10]
+
+        lines = [
+            f"🔎 صياد حمزة X - RADAR {direction}",
+            f"المنصة: {name}",
+            f"العقود المكتملة: {analyzed}",
+            "━━━━━━━━━━━━"
+        ]
+
+        for item in ranked:
+            gaps = "، ".join(item["gaps"]) or "لا توجد فجوات تشخيصية"
+            lines.append(
+                f"\n{item['symbol']} | {item['score']}/100\n"
+                f"السعر: {item['price']}\n"
+                f"النواقص: {gaps}"
+            )
+
+        if ranked:
+            telegram("\n".join(lines))
+        else:
+            telegram(
+                f"🔎 RADAR {direction} - {name}\n"
+                "لا توجد عقود مكتملة البيانات."
+            )
         f"{name}: ANALYZED={analyzed} "
         f"SIGNALS={signals}"
     )
