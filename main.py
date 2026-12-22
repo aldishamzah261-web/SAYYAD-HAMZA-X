@@ -20,7 +20,11 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 EXCHANGES = {
     "BYBIT": ccxt.bybit,
     "OKX": ccxt.okx,
-    "GATE": ccxt.gateio,
+    "GATE": ccxt.gate,
+}
+    
+    
+    
 }
 
 
