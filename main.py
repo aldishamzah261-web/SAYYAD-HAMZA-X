@@ -12,7 +12,7 @@ import requests
 # ==========================================
 
 MIN_SCORE = int(os.getenv("MIN_SCORE", "75"))
-MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "10"))
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "50"))
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
