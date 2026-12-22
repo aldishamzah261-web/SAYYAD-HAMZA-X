@@ -167,7 +167,22 @@ def scan():
             telegram(message)
 
 
+
 if __name__ == "__main__":
     print("SAYYAD HAMZA X STARTED")
     print(datetime.now(timezone.utc).isoformat())
+
+    telegram(
+        "🎯 صياد حمزة X\n"
+        "تم تشغيل محرك المراقبة بنجاح.\n"
+        "اتصال Telegram: نشط\n"
+        "حالة النظام: يعمل\n"
+        "وضع التداول: مراقبة فقط\n"
+        "لا توجد صفقات آلية."
+    )
+
     scan()
+
+    
+    
+    
