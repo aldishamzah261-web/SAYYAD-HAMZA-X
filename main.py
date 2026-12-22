@@ -747,8 +747,10 @@ def main():
     log(f"MIN SCORE: {MIN_SCORE}")
     log("MODE: MONITORING ONLY")
 
-    total_analyzed = 0
-    total_signals = 0
+    analyzed = 0
+signals = 0
+diagnostics = {"LONG": [], "SHORT": []}
+
 
     for name, factory in EXCHANGES.items():
 
