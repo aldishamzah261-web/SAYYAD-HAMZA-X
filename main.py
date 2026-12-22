@@ -675,12 +675,22 @@ def scan_exchange(name, factory):
             for direction in ("LONG", "SHORT"):
 
                 score, reasons = calculate_score(
-                    data, direction                diagnostics[direction].append({
-                    "symbol": symbol,
-                    "score": score,
-                    "price": data["price"],
-                    "gaps": diagnostic_gaps(data, direction),
-                    "reasons": reasons
+    data, direction
+)
+
+diagnostics[direction].append({
+    "symbol": symbol,
+    "score": score,
+    "price": data["price"],
+    "gaps": diagnostic_gaps(data, direction),
+    "reasons": reasons
+})
+                          
+                    
+                    
+                    
+                    
+                    
                 })
                 )
 
