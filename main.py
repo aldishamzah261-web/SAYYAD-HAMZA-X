@@ -507,7 +507,50 @@ def calculate_score(data, direction):
         reasons.append("توافق الهبوط والعقود المفتوحة")
 
     return score, reasons
+def diagnostic_gaps(data, direction):
+    gaps = []
+    expected = "BULLISH" if direction == "LONG" else "BEARISH"
 
+    trends = [data["tf"][tf]["trend"] for tf in TIMEFRAMES]
+    aligned = sum(1 for trend in trends if trend == expected)
+
+    if aligned < 2:
+        gaps.append("ضعف توافق الأطر الزمنية")
+
+    if data["tf"]["15m"]["volume_ratio"] < 1.2:
+        gaps.append("الحجم غير كافٍ")
+
+    pressure = data["flow"]["buy_ratio"] if direction == "LONG" else data["flow"]["sell_ratio"]
+
+    if pressure < 0.55:
+        gaps.append("ضعف ضغط الصفقات")
+
+    if data["oi"]["change"] <= 0:
+        gaps.append("لا يوجد ارتفاع في OI")
+
+    absorption = data["absorption"]
+
+    if direction == "LONG" and not absorption["sell_absorption"]:
+        gaps.append("لا يوجد امتصاص بيع واضح")
+
+    if direction == "SHORT" and not absorption["buy_absorption"]:
+        gaps.append("لا يوجد امتصاص شراء واضح")
+
+    book = data["book"]["ratio"]
+    advantage = book if direction == "LONG" else (1 / book if book > 0 else 0)
+
+    if advantage < 1.2:
+        gaps.append("دفتر الأوامر لا يدعم الاتجاه")
+
+    tf15 = data["tf"]["15m"]
+
+    if direction == "LONG" and tf15["ema9"] <= tf15["ema21"]:
+        gaps.append("الزخم الصاعد غير مؤكد")
+
+    if direction == "SHORT" and tf15["ema9"] >= tf15["ema21"]:
+        gaps.append("الزخم الهابط غير مؤكد")
+
+    return gaps
 
 # ==========================================
 # SYMBOL ANALYSIS
