@@ -3,6 +3,10 @@ import os
 import time
 import requests
 from datetime import datetime, timezone
+from bybit_feed import scan_bybit
+
+
+
 
 # SAYYAD HAMZA X
 # Multi-exchange market scanner
@@ -181,7 +185,10 @@ if __name__ == "__main__":
         "لا توجد صفقات آلية."
     )
 
-    scan()
+    results = scan_bybit()
+
+for item in results:
+    print(item)
 
     
     
