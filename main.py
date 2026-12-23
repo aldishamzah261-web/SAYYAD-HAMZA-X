@@ -1,235 +1,257 @@
 
+"""
+SAYYAD HAMZA X V5
+Spot + Futures Cross-Market Whale Intelligence Scanner
+
+Monitoring only. No order execution.
+Exchanges: OKX, Gate.io, Bybit
+"""
+
 import os
 import time
-import json
+import logging
+import traceback
 from datetime import datetime, timezone
 
 import ccxt
 import requests
 
 
-# =====================================================
-# SAYYAD HAMZA X - WHALE INTELLIGENCE V4
-# MONITORING ONLY - NO TRADE EXECUTION
-# =====================================================
+# =========================================================
+# CONFIGURATION
+# =========================================================
 
-VERSION = "V4.0"
+BOT_NAME = "SAYYAD HAMZA X V5"
 
 MIN_SCORE = int(os.getenv("MIN_SCORE", "75"))
-MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "50"))
-MIN_COVERAGE = float(os.getenv("MIN_COVERAGE", "0.60"))
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "12"))
+MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "1000000"))
+
+TIMEFRAMES = ["15m", "1h", "4h"]
+CANDLE_LIMIT = 60
+TRADE_LIMIT = 150
+ORDERBOOK_LIMIT = 20
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-TIMEFRAMES = ["15m", "1h", "4h"]
+EXCHANGE_IDS = ["okx", "gateio", "bybit"]
 
-REQUEST_TIMEOUT = 20000
-SLEEP_BETWEEN_SYMBOLS = 0.25
-MAX_TELEGRAM_LENGTH = 3900
-
-SESSION = requests.Session()
-SESSION.headers.update({
-    "User-Agent": "SAYYAD-HAMZA-X/4.0"
-})
-
-EXCHANGES = [
-    ("OKX", getattr(ccxt, "okx", None)),
-    ("GATE", getattr(ccxt, "gateio", None)),
-    ("BYBIT", getattr(ccxt, "bybit", None)),
-]
-
-EXCHANGES = [
-    (name, factory)
-    for name, factory in EXCHANGES
-    if factory is not None
-]
-
-# Prevent duplicate alerts during the same workflow run.
 SENT_ALERTS = set()
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
 
-# =====================================================
-# LOGGING
-# =====================================================
-
-def log(message):
-    now = datetime.now(timezone.utc).isoformat()
-    print(f"[{now}] {message}", flush=True)
+log = logging.getLogger(BOT_NAME)
 
 
-# =====================================================
-# TELEGRAM
-# =====================================================
+# =========================================================
+# GENERAL HELPERS
+# =========================================================
 
-def telegram(message):
+def now_utc():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def number(value, default=0.0):
+    try:
+        result = float(value)
+        if result != result or result in (float("inf"), float("-inf")):
+            return default
+        return result
+    except (TypeError, ValueError):
+        return default
+
+
+def percentage_change(new, old):
+    if not old:
+        return None
+    return ((new - old) / abs(old)) * 100
+
+
+def send_telegram(message):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        log("TELEGRAM NOT CONFIGURED")
+        log.info("Telegram not configured. Message printed locally.")
+        print(message)
         return False
 
-    url = (
-        "https://api.telegram.org/bot"
-        + TELEGRAM_TOKEN
-        + "/sendMessage"
-    )
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
 
     try:
-        response = SESSION.post(
+        response = requests.post(
             url,
             json={
                 "chat_id": TELEGRAM_CHAT_ID,
                 "text": message,
                 "disable_web_page_preview": True
             },
-            timeout=15
+            timeout=20
         )
-
         response.raise_for_status()
-
-        result = response.json()
-
-        if not result.get("ok"):
-            log(f"TELEGRAM REJECTED: {result}")
-            return False
-
-        log("TELEGRAM MESSAGE SENT")
         return True
-
-    except Exception as error:
-        log(f"TELEGRAM ERROR: {error}")
+    except Exception as exc:
+        log.error("Telegram error: %s", exc)
         return False
 
 
-def telegram_long(message):
-    if len(message) <= MAX_TELEGRAM_LENGTH:
-        return telegram(message)
+# =========================================================
+# EXCHANGE CONNECTIONS
+# =========================================================
 
-    chunks = []
-    current = ""
+def create_exchange(exchange_id, market_type):
+    exchange_class = getattr(ccxt, exchange_id)
 
-    for line in message.split("\n"):
-        if len(current) + len(line) + 1 > MAX_TELEGRAM_LENGTH:
-            chunks.append(current)
-            current = line
-        else:
-            current += ("\n" if current else "") + line
+    options = {
+        "defaultType": market_type,
+        "adjustForTimeDifference": True
+    }
 
-    if current:
-        chunks.append(current)
+    exchange = exchange_class({
+        "enableRateLimit": True,
+        "timeout": 20000,
+        "options": options
+    })
 
-    success = True
-
-    for chunk in chunks:
-        if not telegram(chunk):
-            success = False
-
-    return success
+    exchange.load_markets()
+    return exchange
 
 
-# =====================================================
-# SAFE NUMERIC CONVERSION
-# =====================================================
+def market_map(exchange, market_type):
+    result = {}
 
-def number(value, default=0.0):
+    for symbol, market in exchange.markets.items():
+        if not market.get("active", True):
+            continue
+
+        if market.get("quote") != "USDT":
+            continue
+
+        if market_type == "spot":
+            if not market.get("spot"):
+                continue
+
+        elif market_type == "swap":
+            if not market.get("swap"):
+                continue
+            if not market.get("linear"):
+                continue
+            if market.get("settle") != "USDT":
+                continue
+
+        base = market.get("base")
+
+        if not base:
+            continue
+
+        result[base] = symbol
+
+    return result
+
+
+# =========================================================
+# MARKET UNIVERSE
+# =========================================================
+
+def get_universe(spot, futures):
+    spot_symbols = market_map(spot, "spot")
+    futures_symbols = market_map(futures, "swap")
+
+    common_bases = set(spot_symbols) & set(futures_symbols)
+
+    if not common_bases:
+        return []
+
     try:
-        result = float(value)
+        spot_tickers = spot.fetch_tickers()
+    except Exception as exc:
+        log.error("Spot tickers unavailable: %s", exc)
+        return []
 
-        if result != result:
-            return default
-
-        if result in (float("inf"), float("-inf")):
-            return default
-
-        return result
-
-    except (TypeError, ValueError):
-        return default
-
-
-# =====================================================
-# EXCHANGE CONNECTION
-# =====================================================
-
-def create_exchange(name, factory):
     try:
-        exchange = factory({
-            "enableRateLimit": True,
-            "timeout": REQUEST_TIMEOUT,
-            "options": {
-                "defaultType": "swap"
-            }
+        futures_tickers = futures.fetch_tickers()
+    except Exception as exc:
+        log.error("Futures tickers unavailable: %s", exc)
+        return []
+
+    ranked = []
+
+    for base in common_bases:
+        spot_symbol = spot_symbols[base]
+        futures_symbol = futures_symbols[base]
+
+        st = spot_tickers.get(spot_symbol, {})
+        ft = futures_tickers.get(futures_symbol, {})
+
+        spot_volume = number(st.get("quoteVolume"))
+        futures_volume = number(ft.get("quoteVolume"))
+
+        combined_volume = spot_volume + futures_volume
+
+        if combined_volume < MIN_QUOTE_VOLUME:
+            continue
+
+        ranked.append({
+            "base": base,
+            "spot_symbol": spot_symbol,
+            "futures_symbol": futures_symbol,
+            "volume": combined_volume
         })
 
-        exchange.load_markets()
+    ranked.sort(key=lambda item: item["volume"], reverse=True)
 
-        log(f"{name}: CONNECTED")
-
-        return exchange
-
-    except Exception as error:
-        log(f"{name}: CONNECTION FAILED: {error}")
-        return None
+    return ranked[:MAX_SYMBOLS]
 
 
-# =====================================================
-# EMA
-# =====================================================
+# =========================================================
+# CANDLE ANALYSIS
+# =========================================================
 
 def ema(values, period):
     if len(values) < period:
         return None
 
     multiplier = 2 / (period + 1)
-
     result = sum(values[:period]) / period
 
     for value in values[period:]:
-        result = (
-            value * multiplier
-            + result * (1 - multiplier)
+        result = (value * multiplier) + (
+            result * (1 - multiplier)
         )
 
     return result
 
 
-# =====================================================
-# QUOTE VOLUME
-# =====================================================
+def rsi(values, period=14):
+    if len(values) <= period:
+        return None
 
-def quote_volume(ticker):
-    value = ticker.get("quoteVolume")
+    gains = []
+    losses = []
 
-    if value is None:
-        info = ticker.get("info", {})
+    for i in range(1, len(values)):
+        change = values[i] - values[i - 1]
+        gains.append(max(change, 0))
+        losses.append(max(-change, 0))
 
-        value = (
-            info.get("turnover24h")
-            or info.get("turnover")
-            or info.get("volCcy24h")
-            or info.get("volume_24h_quote")
-            or 0
-        )
+    avg_gain = sum(gains[-period:]) / period
+    avg_loss = sum(losses[-period:]) / period
 
-    return number(value)
+    if avg_loss == 0:
+        return 100.0
+
+    rs = avg_gain / avg_loss
+    return 100 - (100 / (1 + rs))
 
 
-# =====================================================
-# TIMEFRAME ANALYSIS
-# =====================================================
-
-def timeframe_analysis(exchange, symbol, timeframe):
+def analyze_timeframe(exchange, symbol, timeframe):
     try:
         candles = exchange.fetch_ohlcv(
             symbol,
             timeframe=timeframe,
-            limit=70
+            limit=CANDLE_LIMIT
         )
-
-        if not candles or len(candles) < 35:
-            return None
-
-        # Remove incomplete candle.
-        candles = candles[:-1]
 
         if len(candles) < 30:
             return None
@@ -237,99 +259,85 @@ def timeframe_analysis(exchange, symbol, timeframe):
         closes = [number(c[4]) for c in candles]
         volumes = [number(c[5]) for c in candles]
 
-        e9 = ema(closes[-40:], 9)
-        e21 = ema(closes[-50:], 21)
+        last_price = closes[-1]
+        fast = ema(closes, 9)
+        slow = ema(closes, 21)
 
-        if e9 is None or e21 is None:
+        if not fast or not slow:
             return None
 
-        price = closes[-1]
-
-        if price <= 0:
-            return None
-
-        if price > e9 and e9 > e21:
-            trend = "BULLISH"
-
-        elif price < e9 and e9 < e21:
-            trend = "BEARISH"
-
-        else:
-            trend = "NEUTRAL"
-
-        previous_volumes = volumes[-21:-1]
-
-        average_volume = (
-            sum(previous_volumes) / len(previous_volumes)
-            if previous_volumes else 0
-        )
+        previous_volume = sum(volumes[-21:-1]) / 20
+        current_volume = volumes[-1]
 
         volume_ratio = (
-            volumes[-1] / average_volume
-            if average_volume > 0 else 0
+            current_volume / previous_volume
+            if previous_volume > 0 else 0
         )
 
-        # Recent price structure.
-        previous_high = max(
-            number(c[2]) for c in candles[-10:-1]
+        momentum = percentage_change(
+            closes[-1], closes[-5]
         )
 
-        previous_low = min(
-            number(c[3]) for c in candles[-10:-1]
-        )
+        current_rsi = rsi(closes)
+
+        bullish = fast > slow and last_price > slow
+        bearish = fast < slow and last_price < slow
 
         return {
-            "trend": trend,
-            "price": price,
+            "price": last_price,
+            "ema_fast": fast,
+            "ema_slow": slow,
             "volume_ratio": volume_ratio,
-            "ema9": e9,
-            "ema21": e21,
-            "previous_high": previous_high,
-            "previous_low": previous_low
+            "momentum": momentum,
+            "rsi": current_rsi,
+            "bullish": bullish,
+            "bearish": bearish
         }
 
-    except Exception as error:
-        log(f"TIMEFRAME ERROR {symbol} {timeframe}: {error}")
+    except Exception as exc:
+        log.warning(
+            "Candle error %s %s: %s",
+            symbol, timeframe, exc
+        )
         return None
 
 
-# =====================================================
-# EXECUTED TRADE FLOW
-# =====================================================
+def analyze_market_timeframes(exchange, symbol):
+    results = {}
+
+    for timeframe in TIMEFRAMES:
+        data = analyze_timeframe(
+            exchange, symbol, timeframe
+        )
+
+        if data:
+            results[timeframe] = data
+
+    return results
+
+
+# =========================================================
+# PUBLIC TRADE FLOW
+# =========================================================
 
 def get_trade_flow(exchange, symbol):
     try:
         trades = exchange.fetch_trades(
             symbol,
-            limit=200
+            limit=TRADE_LIMIT
         )
-
-        if not trades:
-            return None
 
         buy_value = 0.0
         sell_value = 0.0
-
         buy_count = 0
         sell_count = 0
 
-        large_buy_value = 0.0
-        large_sell_value = 0.0
-
-        valid_values = []
-
         for trade in trades:
-            side = str(trade.get("side") or "").lower()
-
             price = number(trade.get("price"))
             amount = number(trade.get("amount"))
-
             value = price * amount
 
-            if price <= 0 or amount <= 0:
-                continue
-
-            valid_values.append(value)
+            side = trade.get("side")
 
             if side == "buy":
                 buy_value += value
@@ -344,1001 +352,615 @@ def get_trade_flow(exchange, symbol):
         if total <= 0:
             return None
 
-        # Large trade threshold is relative to the sample.
-        average_trade = (
-            sum(valid_values) / len(valid_values)
-            if valid_values else 0
-        )
-
-        threshold = max(average_trade * 3, 0)
-
-        for trade in trades:
-            side = str(trade.get("side") or "").lower()
-
-            value = (
-                number(trade.get("price"))
-                * number(trade.get("amount"))
-            )
-
-            if value < threshold:
-                continue
-
-            if side == "buy":
-                large_buy_value += value
-
-            elif side == "sell":
-                large_sell_value += value
-
         return {
             "buy_value": buy_value,
             "sell_value": sell_value,
-            "delta": buy_value - sell_value,
             "buy_ratio": buy_value / total,
             "sell_ratio": sell_value / total,
-            "large_buy_value": large_buy_value,
-            "large_sell_value": large_sell_value,
-            "trades": buy_count + sell_count
+            "buy_count": buy_count,
+            "sell_count": sell_count,
+            "total_value": total
         }
 
-    except Exception as error:
-        log(f"TRADE FLOW ERROR {symbol}: {error}")
+    except Exception as exc:
+        log.warning("Trade flow unavailable %s: %s", symbol, exc)
         return None
 
 
-# =====================================================
+# =========================================================
 # OPEN INTEREST
-# =====================================================
+# =========================================================
 
 def get_oi_change(exchange, symbol):
+    if not exchange.has.get("fetchOpenInterestHistory"):
+        return None
+
     try:
-        if not exchange.has.get("fetchOpenInterestHistory"):
-            return None
-
-        since = (
-            exchange.milliseconds()
-            - 24 * 60 * 60 * 1000
-        )
-
         history = exchange.fetch_open_interest_history(
             symbol,
             timeframe="1h",
-            since=since,
-            limit=24
+            limit=3
         )
 
-        if not history or len(history) < 2:
+        if len(history) < 2:
             return None
 
-        records = []
+        def oi_value(item):
+            info = item.get("info", {})
 
-        for item in history:
-            value = (
-                item.get("openInterestValue")
-                or item.get("openInterestAmount")
-            )
+            for key in (
+                "openInterestValue",
+                "openInterestAmount",
+                "openInterest"
+            ):
+                value = number(
+                    item.get(key, info.get(key))
+                )
+                if value > 0:
+                    return value
 
-            value = number(value)
-
-            timestamp = number(item.get("timestamp"))
-
-            if value > 0 and timestamp > 0:
-                records.append((timestamp, value))
-
-        records.sort(key=lambda x: x[0])
-
-        if len(records) < 2:
             return None
 
-        old_time, old_value = records[0]
-        new_time, new_value = records[-1]
+        first = oi_value(history[-2])
+        last = oi_value(history[-1])
 
-        if old_value <= 0 or new_time <= old_time:
+        if first is None or last is None:
             return None
 
-        change = (
-            (new_value / old_value) - 1
-        ) * 100
+        return percentage_change(last, first)
 
-        return {
-            "change": change,
-            "latest": new_value,
-            "old": old_value,
-            "points": len(records),
-            "period_hours": (
-                new_time - old_time
-            ) / 3600000
-        }
-
-    except Exception as error:
-        log(f"OI ERROR {symbol}: {error}")
+    except Exception as exc:
+        log.warning("OI unavailable %s: %s", symbol, exc)
         return None
 
 
-# =====================================================
-# ORDER BOOK NORMALIZATION
-# =====================================================
+# =========================================================
+# FUNDING RATE
+# =========================================================
 
-def normalize_order_levels(levels):
-    result = []
+def get_funding(exchange, symbol):
+    if not exchange.has.get("fetchFundingRate"):
+        return None
 
-    for level in (levels or [])[:20]:
+    try:
+        result = exchange.fetch_funding_rate(symbol)
 
-        try:
-            if isinstance(level, dict):
-                price = number(
-                    level.get("price")
-                )
+        rate = result.get("fundingRate")
 
-                amount = number(
-                    level.get("amount")
-                    or level.get("size")
-                    or level.get("qty")
-                )
+        if rate is None:
+            rate = result.get("info", {}).get("fundingRate")
 
-            elif isinstance(level, (list, tuple)):
-                if len(level) < 2:
-                    continue
+        if rate is None:
+            return None
 
-                price = number(level[0])
-                amount = number(level[1])
+        return number(rate)
 
-            else:
-                continue
-
-            if price > 0 and amount > 0:
-                result.append((price, amount))
-
-        except Exception:
-            continue
-
-    return result
+    except Exception as exc:
+        log.warning("Funding unavailable %s: %s", symbol, exc)
+        return None
 
 
-# =====================================================
-# ORDER BOOK INTELLIGENCE
-# =====================================================
+# =========================================================
+# ORDER BOOK
+# =========================================================
 
 def get_orderbook(exchange, symbol):
     try:
         book = exchange.fetch_order_book(
             symbol,
-            limit=20
+            limit=ORDERBOOK_LIMIT
         )
 
-        bids = normalize_order_levels(
-            book.get("bids", [])
-        )
+        def side_value(levels):
+            total = 0.0
 
-        asks = normalize_order_levels(
-            book.get("asks", [])
-        )
+            for level in (levels or [])[:10]:
+                try:
+                    price = number(level[0])
+                    amount = number(level[1])
+                    total += price * amount
+                except (IndexError, TypeError):
+                    continue
 
-        if not bids or not asks:
+            return total
+
+        bids = side_value(book.get("bids"))
+        asks = side_value(book.get("asks"))
+        total = bids + asks
+
+        if total <= 0:
             return None
-
-        bid_value = sum(
-            price * amount
-            for price, amount in bids[:10]
-        )
-
-        ask_value = sum(
-            price * amount
-            for price, amount in asks[:10]
-        )
-
-        if bid_value <= 0 or ask_value <= 0:
-            return None
-
-        best_bid = max(p for p, a in bids)
-        best_ask = min(p for p, a in asks)
-
-        if best_ask <= best_bid:
-            return None
-
-        mid = (best_bid + best_ask) / 2
-
-        spread = (
-            (best_ask - best_bid) / mid
-        ) * 100
 
         return {
-            "ratio": bid_value / ask_value,
-            "bid_value": bid_value,
-            "ask_value": ask_value,
-            "spread_pct": spread,
-            "levels": min(len(bids), len(asks))
+            "bid_value": bids,
+            "ask_value": asks,
+            "imbalance": (bids - asks) / total
         }
 
-    except Exception as error:
-        log(f"ORDERBOOK ERROR {symbol}: {error}")
+    except Exception as exc:
+        log.warning("Order book unavailable %s: %s", symbol, exc)
         return None
 
 
-# =====================================================
+# =========================================================
 # ABSORPTION PROXY
-# NOT DIRECT PROOF OF ABSORPTION
-# =====================================================
+# =========================================================
 
-def detect_absorption(exchange, symbol, flow):
-    try:
-        if flow is None:
-            return None
-
-        candles = exchange.fetch_ohlcv(
-            symbol,
-            timeframe="15m",
-            limit=12
-        )
-
-        if not candles or len(candles) < 6:
-            return None
-
-        candles = candles[:-1]
-
-        if len(candles) < 4:
-            return None
-
-        recent = candles[-4:]
-
-        old_price = number(recent[0][4])
-        latest_price = number(recent[-1][4])
-
-        if old_price <= 0:
-            return None
-
-        price_change = (
-            (latest_price / old_price) - 1
-        ) * 100
-
-        sell_absorption = (
-            flow["sell_ratio"] >= 0.65
-            and price_change >= -0.10
-        )
-
-        buy_absorption = (
-            flow["buy_ratio"] >= 0.65
-            and price_change <= 0.10
-        )
-
-        return {
-            "sell_absorption": sell_absorption,
-            "buy_absorption": buy_absorption,
-            "price_change": price_change
-        }
-
-    except Exception as error:
-        log(f"ABSORPTION ERROR {symbol}: {error}")
+def detect_absorption(candles, flow):
+    if not candles or not flow:
         return None
 
+    data = candles.get("15m")
 
-# =====================================================
-# DATA COVERAGE
-# =====================================================
+    if not data:
+        return None
 
-def data_coverage(data):
-    sources = [
-        data.get("flow"),
-        data.get("oi"),
-        data.get("book"),
-        data.get("absorption")
-    ]
+    momentum = data.get("momentum") or 0
+    buy_ratio = flow.get("buy_ratio", 0.5)
+    sell_ratio = flow.get("sell_ratio", 0.5)
 
-    available = sum(
-        source is not None
-        for source in sources
-    )
+    # Proxy only: not proof of hidden institutional orders.
+    if buy_ratio >= 0.60 and momentum <= 0.3:
+        return "BUY_PRESSURE_WITH_WEAK_PRICE_RESPONSE"
 
-    return available / len(sources)
+    if sell_ratio >= 0.60 and momentum >= -0.3:
+        return "SELL_PRESSURE_WITH_WEAK_PRICE_RESPONSE"
+
+    return None
 
 
-def missing_data(data):
-    missing = []
+# =========================================================
+# SCORING ENGINE
+# =========================================================
 
-    for key, label in [
-        ("flow", "TRADE FLOW"),
-        ("oi", "OPEN INTEREST"),
-        ("book", "ORDER BOOK"),
-        ("absorption", "ABSORPTION")
-    ]:
-        if data.get(key) is None:
-            missing.append(label)
+def calculate_score(direction, spot_data, futures_data,
+                    spot_flow, futures_flow, oi,
+                    funding, spot_book, futures_book,
+                    absorption):
 
-    return missing
-
-
-# =====================================================
-# EVIDENCE SCORING
-# MAXIMUM = 100
-# NO DUPLICATE EMA POINTS
-# =====================================================
-
-def calculate_score(data, direction):
     score = 0
     reasons = []
 
-    is_long = direction == "LONG"
+    bullish = direction == "LONG"
 
-    expected = (
-        "BULLISH" if is_long else "BEARISH"
-    )
+    def award(condition, points, reason):
+        nonlocal score
 
-    # 1. Multi-timeframe agreement: 15 points.
-    trends = [
-        data["tf"][tf]["trend"]
-        for tf in TIMEFRAMES
+        if condition:
+            score += points
+            reasons.append(reason)
+
+    # 1. Multi-timeframe trend: 15 points
+    spot_trends = [
+        d["bullish"] if bullish else d["bearish"]
+        for d in spot_data.values()
     ]
 
-    aligned = sum(
-        trend == expected
-        for trend in trends
+    futures_trends = [
+        d["bullish"] if bullish else d["bearish"]
+        for d in futures_data.values()
+    ]
+
+    trend_count = sum(spot_trends) + sum(futures_trends)
+
+    award(
+        trend_count >= 4,
+        15,
+        "توافق اتجاه عدة أطر زمنية"
     )
 
-    if aligned == 3:
-        score += 15
-        reasons.append("توافق الأطر الزمنية الثلاثة")
+    # 2. Volume confirmation: 10 points
+    volume_values = []
 
-    elif aligned == 2:
-        score += 10
-        reasons.append("توافق إطارين زمنيين")
+    for data in list(spot_data.values()) + list(futures_data.values()):
+        volume_values.append(data["volume_ratio"])
 
-    # 2. Volume: 10 points.
-    volume = data["tf"]["15m"]["volume_ratio"]
+    strong_volume = any(v >= 1.5 for v in volume_values)
 
-    if volume >= 2:
-        score += 10
-        reasons.append("ارتفاع قوي في الحجم")
+    award(
+        strong_volume,
+        10,
+        "ارتفاع حجم التداول مقارنة بمتوسطه"
+    )
 
-    elif volume >= 1.5:
-        score += 7
-        reasons.append("ارتفاع ملحوظ في الحجم")
-
-    elif volume >= 1.2:
-        score += 4
-
-    # 3. Trade flow: 15 points.
-    flow = data.get("flow")
-
-    if flow:
-        pressure = (
-            flow["buy_ratio"]
-            if is_long else flow["sell_ratio"]
+    # 3. Spot trade flow: 12 points
+    if spot_flow:
+        ratio = (
+            spot_flow["buy_ratio"]
+            if bullish else spot_flow["sell_ratio"]
         )
 
-        if pressure >= 0.70:
-            score += 15
-            reasons.append("تدفق صفقات قوي")
-
-        elif pressure >= 0.62:
-            score += 11
-            reasons.append("أفضلية تدفق الصفقات")
-
-        elif pressure >= 0.55:
-            score += 6
-
-    # 4. OI: 15 points.
-    oi = data.get("oi")
-
-    if oi and flow:
-        oi_change = oi["change"]
-
-        pressure = (
-            flow["buy_ratio"]
-            if is_long else flow["sell_ratio"]
+        award(
+            ratio >= 0.60,
+            12,
+            "تدفق تداول فوري يميل إلى اتجاه الإشارة"
         )
 
-        if oi_change >= 1.0 and pressure >= 0.60:
-            score += 15
-            reasons.append("ارتفاع OI مع تدفق الاتجاه")
-
-        elif oi_change >= 0.3 and pressure >= 0.55:
-            score += 9
-            reasons.append("ارتفاع محدود في OI")
-
-    # 5. Absorption proxy: 15 points.
-    absorption = data.get("absorption")
-
-    if absorption:
-        if (
-            is_long
-            and absorption["sell_absorption"]
-        ):
-            score += 15
-            reasons.append("امتصاص بيع محتمل")
-
-        elif (
-            not is_long
-            and absorption["buy_absorption"]
-        ):
-            score += 15
-            reasons.append("امتصاص شراء محتمل")
-
-    # 6. Order book: 10 points.
-    book = data.get("book")
-
-    if book:
-        ratio = book["ratio"]
-
-        advantage = (
-            ratio if is_long
-            else 1 / ratio if ratio > 0
-            else 0
+    # 4. Futures trade flow: 12 points
+    if futures_flow:
+        ratio = (
+            futures_flow["buy_ratio"]
+            if bullish else futures_flow["sell_ratio"]
         )
 
-        if advantage >= 1.5:
-            score += 10
-            reasons.append("أفضلية واضحة في دفتر الأوامر")
+        award(
+            ratio >= 0.60,
+            12,
+            "تدفق تداول العقود يميل إلى اتجاه الإشارة"
+        )
 
-        elif advantage >= 1.2:
-            score += 7
-            reasons.append("أفضلية دفتر الأوامر")
+    # 5. Open interest change: 10 points
+    if oi is not None:
+        award(
+            oi >= 1.0 if bullish else oi <= -1.0,
+            10,
+            "تغير الفائدة المفتوحة يدعم الاتجاه"
+        )
 
-    # 7. Price structure: 10 points.
-    tf15 = data["tf"]["15m"]
+    # 6. Funding: 5 points
+    if funding is not None:
+        award(
+            funding < 0 if bullish else funding > 0,
+            5,
+            "معدل التمويل في الجانب المقابل"
+        )
 
-    if is_long:
-        if tf15["price"] > tf15["previous_high"]:
-            score += 10
-            reasons.append("اختراق قمة محلية مؤكدة")
+    # 7. Spot / Futures cross-market agreement: 10
+    if spot_flow and futures_flow:
+        spot_ratio = (
+            spot_flow["buy_ratio"]
+            if bullish else spot_flow["sell_ratio"]
+        )
+        futures_ratio = (
+            futures_flow["buy_ratio"]
+            if bullish else futures_flow["sell_ratio"]
+        )
 
-    else:
-        if tf15["price"] < tf15["previous_low"]:
-            score += 10
-            reasons.append("كسر قاع محلي مؤكد")
+        award(
+            spot_ratio >= 0.55 and futures_ratio >= 0.55,
+            10,
+            "توافق تدفق السوق الفوري والعقود"
+        )
 
-    # 8. Large trade imbalance: 10 points.
-    if flow:
-        large_buy = flow["large_buy_value"]
-        large_sell = flow["large_sell_value"]
+    # 8. Order book: 10 points
+    if spot_book and futures_book:
+        spot_imbalance = spot_book["imbalance"]
+        futures_imbalance = futures_book["imbalance"]
 
-        large_total = large_buy + large_sell
+        award(
+            spot_imbalance >= 0.15 and futures_imbalance >= 0.15
+            if bullish else
+            spot_imbalance <= -0.15 and futures_imbalance <= -0.15,
+            10,
+            "اختلال دفتر الأوامر يدعم الاتجاه"
+        )
 
-        if large_total > 0:
-            large_pressure = (
-                large_buy / large_total
-                if is_long
-                else large_sell / large_total
-            )
+    # 9. Absorption proxy: 6 points
+    award(
+        absorption == (
+            "BUY_PRESSURE_WITH_WEAK_PRICE_RESPONSE"
+            if bullish else
+            "SELL_PRESSURE_WITH_WEAK_PRICE_RESPONSE"
+        ),
+        6,
+        "ظهور نمط ضغط تداول مع استجابة سعرية ضعيفة"
+    )
 
-            if large_pressure >= 0.75:
-                score += 10
-                reasons.append("تفوق الصفقات الكبيرة")
+    # 10. Momentum: 10 points
+    momentum_values = []
 
-            elif large_pressure >= 0.65:
-                score += 6
-                reasons.append("أفضلية الصفقات الكبيرة")
+    for data in list(spot_data.values()) + list(futures_data.values()):
+        momentum = data.get("momentum")
+
+        if momentum is not None:
+            momentum_values.append(momentum)
+
+    if momentum_values:
+        average_momentum = sum(momentum_values) / len(momentum_values)
+
+        award(
+            average_momentum > 0.3 if bullish else average_momentum < -0.3,
+            10,
+            "زخم سعري متوافق مع الاتجاه"
+        )
 
     return min(score, 100), reasons
 
 
-# =====================================================
-# DIAGNOSTICS
-# =====================================================
-
-def diagnostic_gaps(data, direction):
-    gaps = []
-
-    expected = (
-        "BULLISH" if direction == "LONG"
-        else "BEARISH"
-    )
-
-    aligned = sum(
-        data["tf"][tf]["trend"] == expected
-        for tf in TIMEFRAMES
-    )
-
-    if aligned < 2:
-        gaps.append("ضعف توافق الأطر الزمنية")
-
-    if data["tf"]["15m"]["volume_ratio"] < 1.2:
-        gaps.append("الحجم غير كاف")
-
-    flow = data.get("flow")
-
-    if flow is None:
-        gaps.append("تدفق الصفقات مفقود")
-
-    else:
-        pressure = (
-            flow["buy_ratio"]
-            if direction == "LONG"
-            else flow["sell_ratio"]
-        )
-
-        if pressure < 0.55:
-            gaps.append("ضغط الصفقات ضعيف")
-
-    oi = data.get("oi")
-
-    if oi is None:
-        gaps.append("بيانات OI مفقودة")
-
-    elif oi["change"] <= 0:
-        gaps.append("OI غير متزايد")
-
-    absorption = data.get("absorption")
-
-    if absorption is None:
-        gaps.append("بيانات الامتصاص مفقودة")
-
-    elif (
-        direction == "LONG"
-        and not absorption["sell_absorption"]
-    ):
-        gaps.append("لا يوجد امتصاص بيع محتمل")
-
-    elif (
-        direction == "SHORT"
-        and not absorption["buy_absorption"]
-    ):
-        gaps.append("لا يوجد امتصاص شراء محتمل")
-
-    book = data.get("book")
-
-    if book is None:
-        gaps.append("دفتر الأوامر مفقود")
-
-    else:
-        ratio = book["ratio"]
-
-        advantage = (
-            ratio if direction == "LONG"
-            else 1 / ratio if ratio > 0
-            else 0
-        )
-
-        if advantage < 1.2:
-            gaps.append("دفتر الأوامر لا يدعم الاتجاه")
-
-    return gaps
-
-
-# =====================================================
+# =========================================================
 # SYMBOL ANALYSIS
-# =====================================================
+# =========================================================
 
-def analyze_symbol(exchange, symbol):
-    tf = {}
+def analyze_symbol(spot, futures, item):
+    spot_symbol = item["spot_symbol"]
+    futures_symbol = item["futures_symbol"]
 
-    for timeframe in TIMEFRAMES:
-        result = timeframe_analysis(
-            exchange,
-            symbol,
-            timeframe
-        )
+    spot_data = analyze_market_timeframes(
+        spot, spot_symbol
+    )
 
-        if result is None:
-            log(
-                f"{symbol}: REQUIRED TIMEFRAME "
-                f"{timeframe} MISSING"
-            )
-            return None
+    futures_data = analyze_market_timeframes(
+        futures, futures_symbol
+    )
 
-        tf[timeframe] = result
+    if not spot_data or not futures_data:
+        return None
 
-    flow = get_trade_flow(exchange, symbol)
+    spot_flow = get_trade_flow(spot, spot_symbol)
+    futures_flow = get_trade_flow(futures, futures_symbol)
 
-    oi = get_oi_change(exchange, symbol)
+    oi = get_oi_change(futures, futures_symbol)
+    funding = get_funding(futures, futures_symbol)
 
-    book = get_orderbook(exchange, symbol)
+    spot_book = get_orderbook(spot, spot_symbol)
+    futures_book = get_orderbook(futures, futures_symbol)
 
     absorption = detect_absorption(
-        exchange,
-        symbol,
-        flow
+        spot_data, spot_flow
     )
 
-    data = {
-        "tf": tf,
-        "flow": flow,
-        "oi": oi,
-        "book": book,
-        "absorption": absorption,
-        "price": tf["15m"]["price"]
-    }
-
-    coverage = data_coverage(data)
-
-    missing = missing_data(data)
-
-    log(
-        f"{symbol}: COVERAGE={coverage:.0%} "
-        f"MISSING={','.join(missing) if missing else 'NONE'}"
+    price = (
+        futures_data.get("15m", {}).get("price")
+        or spot_data.get("15m", {}).get("price")
     )
 
-    return data
-
-
-# =====================================================
-# CONFIDENCE
-# Separate from directional score
-# =====================================================
-
-def confidence_label(data, score):
-    coverage = data_coverage(data)
-
-    if coverage < 0.60:
-        return "منخفضة"
-
-    if score >= 85 and coverage >= 0.75:
-        return "مرتفعة نسبياً"
-
-    if score >= 75 and coverage >= 0.75:
-        return "متوسطة"
-
-    return "محدودة"
-
-
-# =====================================================
-# SIGNAL MESSAGE
-# =====================================================
-
-def build_signal_message(
-    name,
-    symbol,
-    direction,
-    score,
-    data,
-    reasons
-):
-    flow = data.get("flow")
-    oi = data.get("oi")
-    book = data.get("book")
-    absorption = data.get("absorption")
-
-    buy = (
-        f"{flow['buy_ratio'] * 100:.1f}%"
-        if flow else "غير متاح"
-    )
-
-    sell = (
-        f"{flow['sell_ratio'] * 100:.1f}%"
-        if flow else "غير متاح"
-    )
-
-    oi_change = (
-        f"{oi['change']:.2f}%"
-        if oi else "غير متاح"
-    )
-
-    book_ratio = (
-        f"{book['ratio']:.2f}"
-        if book else "غير متاح"
-    )
-
-    large_buy = (
-        f"{flow['large_buy_value']:.2f}"
-        if flow else "غير متاح"
-    )
-
-    large_sell = (
-        f"{flow['large_sell_value']:.2f}"
-        if flow else "غير متاح"
-    )
-
-    coverage = data_coverage(data) * 100
-
-    missing = missing_data(data)
-
-    confidence = confidence_label(data, score)
-
-    absorption_text = "غير متاح"
-
-    if absorption:
-        absorption_text = (
-            f"Sell absorption: "
-            f"{absorption['sell_absorption']}\n"
-            f"Buy absorption: "
-            f"{absorption['buy_absorption']}"
-        )
-
-    return (
-        "🎯 SAYYAD HAMZA X V4\n"
-        "🐋 WHALE INTELLIGENCE\n"
-        "━━━━━━━━━━━━━━\n"
-        f"العملة: {symbol}\n"
-        f"المنصة: {name}\n"
-        f"الاتجاه: {direction}\n"
-        f"السعر: {data['price']}\n"
-        f"التقييم: {score}/100\n"
-        f"الثقة: {confidence}\n"
-        f"اكتمال الأدلة: {coverage:.0f}%\n"
-        "\n"
-        "📊 MULTI TIMEFRAME\n"
-        f"15M: {data['tf']['15m']['trend']}\n"
-        f"1H: {data['tf']['1h']['trend']}\n"
-        f"4H: {data['tf']['4h']['trend']}\n"
-        "\n"
-        "🐋 MARKET FLOW\n"
-        f"Buy ratio: {buy}\n"
-        f"Sell ratio: {sell}\n"
-        f"Large buys: {large_buy}\n"
-        f"Large sells: {large_sell}\n"
-        f"OI change: {oi_change}\n"
-        f"Book ratio: {book_ratio}\n"
-        "\n"
-        "🔬 ABSORPTION PROXY\n"
-        f"{absorption_text}\n"
-        "\n"
-        f"الأسباب: {', '.join(reasons)}\n"
-        f"البيانات الناقصة: "
-        f"{', '.join(missing) if missing else 'لا يوجد'}\n"
-        "\n"
-        "تنبيه: تدفق الصفقات ليس تتبع محافظ الحيتان.\n"
-        "الصفقات الكبيرة تقدير نسبي للعينة.\n"
-        "الامتصاص مؤشر تقديري وليس إثباتاً.\n"
-        "دفتر الأوامر لا يثبت تنفيذ أوامر معلقة.\n"
-        "مراقبة فقط - لا تنفيذ صفقات."
-    )
-
-
-# =====================================================
-# RADAR REPORT
-# =====================================================
-
-def send_radar_report(
-    name,
-    direction,
-    diagnostics,
-    analyzed
-):
-    ranked = sorted(
-        diagnostics[direction],
-        key=lambda item: item["score"],
-        reverse=True
-    )[:10]
-
-    lines = [
-        f"🔎 SAYYAD HAMZA X V4",
-        f"RADAR: {direction}",
-        f"المنصة: {name}",
-        f"العقود المحللة: {analyzed}",
-        "━━━━━━━━━━━━"
-    ]
-
-    for item in ranked:
-        gaps = (
-            "، ".join(item["gaps"])
-            if item["gaps"]
-            else "لا توجد فجوات تشخيصية"
-        )
-
-        lines.append(
-            f"\n{item['symbol']} | "
-            f"{item['score']}/100\n"
-            f"السعر: {item['price']}\n"
-            f"التغطية: {item['coverage']:.0%}\n"
-            f"النواقص: {gaps}"
-        )
-
-    if ranked:
-        telegram_long("\n".join(lines))
-
-    else:
-        telegram(
-            f"🔎 RADAR {direction} - {name}\n"
-            "لا توجد نتائج فنية كافية."
-        )
-
-
-# =====================================================
-# EXCHANGE SCANNER
-# =====================================================
-
-def scan_exchange(name, factory):
-    exchange = create_exchange(name, factory)
-
-    if exchange is None:
-        return 0, 0
-
-    analyzed = 0
-    signals = 0
-
-    diagnostics = {
-        "LONG": [],
-        "SHORT": []
-    }
-
-    try:
-        tickers = exchange.fetch_tickers()
-
-        candidates = []
-
-        for symbol, market in exchange.markets.items():
-
-            if not market.get("swap"):
-                continue
-
-            if market.get("quote") != "USDT":
-                continue
-
-            if market.get("settle") != "USDT":
-                continue
-
-            if not market.get("active", True):
-                continue
-
-            if market.get("linear") is False:
-                continue
-
-            base = str(
-                market.get("base") or ""
-            ).upper()
-
-            if base in {
-                "NVDA", "SAMSUNG", "SKHYNIX",
-                "XAG", "XAU", "CL"
-            }:
-                continue
-
-            ticker = tickers.get(symbol)
-
-            if not ticker:
-                continue
-
-            turnover = quote_volume(ticker)
-
-            if turnover <= 0:
-                continue
-
-            candidates.append((turnover, symbol))
-
-        candidates.sort(
-            key=lambda item: item[0],
-            reverse=True
-        )
-
-        selected = candidates[:MAX_SYMBOLS]
-
-        log(
-            f"{name}: AVAILABLE={len(candidates)} "
-            f"SELECTED={len(selected)}"
-        )
-
-        for turnover, symbol in selected:
-
-            log(
-                f"{name}: ANALYZING {symbol} "
-                f"TURNOVER={turnover:.0f}"
-            )
-
-            data = analyze_symbol(
-                exchange,
-                symbol
-            )
-
-            if data is None:
-                continue
-
-            analyzed += 1
-
-            coverage = data_coverage(data)
-
-            for direction in ("LONG", "SHORT"):
-
-                score, reasons = calculate_score(
-                    data,
-                    direction
-                )
-
-                gaps = diagnostic_gaps(
-                    data,
-                    direction
-                )
-
-                diagnostics[direction].append({
-                    "symbol": symbol,
-                    "score": score,
-                    "price": data["price"],
-                    "coverage": coverage,
-                    "gaps": gaps
-                })
-
-                log(
-                    f"{name} {symbol} {direction} "
-                    f"SCORE={score}/100 "
-                    f"COVERAGE={coverage:.0%}"
-                )
-
-                if score < MIN_SCORE:
-                    continue
-
-                if coverage < MIN_COVERAGE:
-                    log(
-                        f"{symbol}: BLOCKED "
-                        f"LOW COVERAGE"
-                    )
-                    continue
-
-                alert_key = (
-                    name,
-                    symbol,
-                    direction
-                )
-
-                if alert_key in SENT_ALERTS:
-                    continue
-
-                message = build_signal_message(
-                    name,
-                    symbol,
-                    direction,
-                    score,
-                    data,
-                    reasons
-                )
-
-                if telegram(message):
-                    SENT_ALERTS.add(alert_key)
-                    signals += 1
-
-            time.sleep(SLEEP_BETWEEN_SYMBOLS)
-
-    except Exception as error:
-        log(f"{name} SCAN ERROR: {error}")
-
-    finally:
-        try:
-            exchange.close()
-        except Exception as error:
-            log(f"{name} CLOSE ERROR: {error}")
+    results = []
 
     for direction in ("LONG", "SHORT"):
-        send_radar_report(
-            name,
+        score, reasons = calculate_score(
             direction,
-            diagnostics,
-            analyzed
+            spot_data,
+            futures_data,
+            spot_flow,
+            futures_flow,
+            oi,
+            funding,
+            spot_book,
+            futures_book,
+            absorption
         )
 
-    log(
-        f"{name}: ANALYZED={analyzed} "
-        f"SIGNALS={signals}"
+        results.append({
+            "exchange": spot.id,
+            "symbol": spot_symbol,
+            "futures_symbol": futures_symbol,
+            "direction": direction,
+            "score": score,
+            "price": price,
+            "oi_change": oi,
+            "funding": funding,
+            "spot_buy_ratio": (
+                spot_flow["buy_ratio"] if spot_flow else None
+            ),
+            "futures_buy_ratio": (
+                futures_flow["buy_ratio"] if futures_flow else None
+            ),
+            "absorption": absorption,
+            "reasons": reasons
+        })
+
+    return results
+
+
+# =========================================================
+# ARABIC ALERT
+# =========================================================
+
+def format_percent(value):
+    if value is None:
+        return "غير متاح"
+    return f"{value:.2f}%"
+
+
+def build_signal_message(signal):
+    direction = (
+        "شراء محتمل LONG"
+        if signal["direction"] == "LONG"
+        else "بيع محتمل SHORT"
     )
 
-    return analyzed, signals
+    reasons = "\n".join(
+        f"• {reason}"
+        for reason in signal["reasons"]
+    )
+
+    return (
+        f"🎯 {BOT_NAME}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"المنصة: {signal['exchange'].upper()}\n"
+        f"العملة: {signal['symbol']}\n"
+        f"الاتجاه: {direction}\n"
+        f"التقييم: {signal['score']}/100\n"
+        f"السعر: {signal['price']}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📊 أدلة السوق:\n"
+        f"Spot Buy Ratio: "
+        f"{format_percent(signal['spot_buy_ratio'] * 100 if signal['spot_buy_ratio'] is not None else None)}\n"
+        f"Futures Buy Ratio: "
+        f"{format_percent(signal['futures_buy_ratio'] * 100 if signal['futures_buy_ratio'] is not None else None)}\n"
+        f"OI Change: {format_percent(signal['oi_change'])}\n"
+        f"Funding: "
+        f"{signal['funding'] if signal['funding'] is not None else 'غير متاح'}\n"
+        f"Absorption Proxy: {signal['absorption'] or 'غير ظاهر'}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🧠 أسباب التقييم:\n"
+        f"{reasons or 'لا توجد أدلة كافية'}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"⚠️ مراقبة فقط، لا يوجد تنفيذ صفقات.\n"
+        f"⚠️ تدفق الصفقات عينة عامة وليس تحديداً لهوية الحيتان.\n"
+        f"الوقت: {now_utc()}"
+    )
 
 
-# =====================================================
+# =========================================================
+# EXCHANGE SCANNER
+# =========================================================
+
+def scan_exchange(exchange_id):
+    spot = None
+    futures = None
+    signals = []
+
+    try:
+        log.info("Connecting to %s Spot...", exchange_id)
+        spot = create_exchange(exchange_id, "spot")
+
+        log.info("Connecting to %s Futures...", exchange_id)
+        futures = create_exchange(exchange_id, "swap")
+
+        universe = get_universe(spot, futures)
+
+        log.info(
+            "%s: %s common Spot/Futures symbols",
+            exchange_id,
+            len(universe)
+        )
+
+        for index, item in enumerate(universe, 1):
+            try:
+                log.info(
+                    "%s scanning %s/%s: %s",
+                    exchange_id,
+                    index,
+                    len(universe),
+                    item["base"]
+                )
+
+                results = analyze_symbol(
+                    spot,
+                    futures,
+                    item
+                )
+
+                if not results:
+                    continue
+
+                for signal in results:
+                    signals.append(signal)
+
+                    if signal["score"] < MIN_SCORE:
+                        continue
+
+                    key = (
+                        signal["exchange"],
+                        signal["symbol"],
+                        signal["direction"]
+                    )
+
+                    if key in SENT_ALERTS:
+                        continue
+
+                    message = build_signal_message(signal)
+
+                    if send_telegram(message):
+                        SENT_ALERTS.add(key)
+
+                time.sleep(0.2)
+
+            except Exception as exc:
+                log.error(
+                    "Symbol error %s: %s",
+                    item["base"],
+                    exc
+                )
+
+    except Exception as exc:
+        log.error(
+            "%s connection/scanning failed: %s",
+            exchange_id,
+            exc
+        )
+
+    finally:
+        for client in (spot, futures):
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    return signals
+
+
+# =========================================================
+# RADAR REPORT
+# =========================================================
+
+def send_radar_report(all_signals):
+    ranked = sorted(
+        all_signals,
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
+    top = ranked[:10]
+
+    lines = [
+        f"📡 {BOT_NAME} - تقرير الرادار",
+        f"الوقت: {now_utc()}",
+        f"عدد التحليلات: {len(all_signals)}",
+        f"حد التنبيه: {MIN_SCORE}/100",
+        "━━━━━━━━━━━━━━━━━━"
+    ]
+
+    if not top:
+        lines.append("لم تتوفر تحليلات كافية في هذه الجولة.")
+    else:
+        for item in top:
+            lines.append(
+                f"{item['exchange'].upper()} | "
+                f"{item['symbol']} | "
+                f"{item['direction']} | "
+                f"{item['score']}/100"
+            )
+
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━",
+        "النظام يعمل بوضع المراقبة فقط.",
+        "لا توجد صفقات آلية.",
+        "النتائج ليست ضماناً لحركة السعر."
+    ])
+
+    send_telegram("\n".join(lines))
+
+
+# =========================================================
 # MAIN
-# =====================================================
+# =========================================================
 
 def main():
-    log("=" * 50)
-    log(f"SAYYAD HAMZA X {VERSION} STARTED")
-    log(f"MIN SCORE: {MIN_SCORE}")
-    log(f"MIN COVERAGE: {MIN_COVERAGE:.0%}")
-    log(f"MAX SYMBOLS: {MAX_SYMBOLS}")
-    log("MODE: MONITORING ONLY")
-    log("TRADE EXECUTION: DISABLED")
-    log("=" * 50)
+    log.info("=" * 55)
+    log.info("%s STARTED", BOT_NAME)
+    log.info("Mode: SPOT + FUTURES")
+    log.info("Execution: DISABLED")
+    log.info("Minimum score: %s", MIN_SCORE)
+    log.info("=" * 55)
 
-    total_analyzed = 0
-    total_signals = 0
+    all_signals = []
+    working_exchanges = 0
 
-    for name, factory in EXCHANGES:
+    for exchange_id in EXCHANGE_IDS:
+        log.info("Starting exchange: %s", exchange_id)
 
-        analyzed, signals = scan_exchange(
-            name,
-            factory
-        )
+        signals = scan_exchange(exchange_id)
 
-        total_analyzed += analyzed
-        total_signals += signals
+        if signals:
+            working_exchanges += 1
+            all_signals.extend(signals)
 
-    log("=" * 50)
-    log(f"TOTAL ANALYZED: {total_analyzed}")
-    log(f"TOTAL SIGNALS: {total_signals}")
-    log("=" * 50)
+    send_radar_report(all_signals)
 
-    telegram(
-        "🐋 SAYYAD HAMZA X V4\n"
-        "اكتمل فحص السوق.\n"
-        f"العقود المحللة: {total_analyzed}\n"
-        f"الإشارات المرسلة: {total_signals}\n"
-        "وضع النظام: مراقبة فقط."
-    )
+    log.info("=" * 55)
+    log.info("SCAN COMPLETED")
+    log.info("Working exchanges: %s", working_exchanges)
+    log.info("Total analyzed results: %s", len(all_signals))
+    log.info("Alerts threshold: %s", MIN_SCORE)
+    log.info("=" * 55)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        log.error("FATAL ERROR:\n%s", traceback.format_exc())
+        raise
