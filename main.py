@@ -793,7 +793,7 @@ def scan_exchange(name, factory):
             time.sleep(0.3)
 
     except Exception as e:
-        log(f"{name} SCAN ERROR: {e}")
+        for direction in ("LONG", "SHORT"):
 
     finally:
         try:
