@@ -8,7 +8,7 @@ import requests
 
 # ==========================================
 # SAYYAD HAMZA X - WHALE INTELLIGENCE V2
-# Monitoring ONLY - NO TRADE EXECUTION
+# MONITORING ONLY - NO TRADE EXECUTION
 # ==========================================
 
 MIN_SCORE = int(os.getenv("MIN_SCORE", "75"))
@@ -26,13 +26,14 @@ EXCHANGES = {
 }
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "SAYYAD-HAMZA-X/2.0"})
+SESSION.headers.update({
+    "User-Agent": "SAYYAD-HAMZA-X/2.1"
+})
 
 
 def log(message):
     print(
-        f"[{datetime.now(timezone.utc).isoformat()}] "
-        f"{message}",
+        f"[{datetime.now(timezone.utc).isoformat()}] {message}",
         flush=True
     )
 
@@ -51,8 +52,8 @@ def telegram(message):
             },
             timeout=15
         )
-        response.raise_for_status()
 
+        response.raise_for_status()
         result = response.json()
 
         if not result.get("ok"):
@@ -72,7 +73,9 @@ def create_exchange(name, factory):
         exchange = factory({
             "enableRateLimit": True,
             "timeout": 20000,
-            "options": {"defaultType": "swap"}
+            "options": {
+                "defaultType": "swap"
+            }
         })
 
         exchange.load_markets()
@@ -134,7 +137,7 @@ def timeframe_analysis(exchange, symbol, timeframe):
         if len(candles) < 30:
             return None
 
-        # Ignore potentially incomplete current candle
+        # Ignore incomplete current candle
         candles = candles[:-1]
 
         closes = [float(x[4]) for x in candles]
@@ -176,7 +179,7 @@ def timeframe_analysis(exchange, symbol, timeframe):
 
 
 # ==========================================
-# CVD / EXECUTED TRADE FLOW
+# EXECUTED TRADE FLOW
 # ==========================================
 
 def get_trade_flow(exchange, symbol):
@@ -231,16 +234,18 @@ def get_trade_flow(exchange, symbol):
 
 
 # ==========================================
-# OPEN INTEREST HISTORY
+# OPEN INTEREST
 # ==========================================
 
 def get_oi_change(exchange, symbol):
     try:
         if not exchange.has.get("fetchOpenInterestHistory"):
-            log(f"{symbol}: OI HISTORY NOT SUPPORTED")
             return None
 
-        since = exchange.milliseconds() - 3 * 60 * 60 * 1000
+        since = (
+            exchange.milliseconds()
+            - 3 * 60 * 60 * 1000
+        )
 
         history = exchange.fetch_open_interest_history(
             symbol,
@@ -260,17 +265,17 @@ def get_oi_change(exchange, symbol):
                 or item.get("openInterestAmount")
             )
 
-            if value is not None and float(value) > 0:
-                valid.append(float(value))
+            if value is not None:
+                value = float(value)
+
+                if value > 0:
+                    valid.append(value)
 
         if len(valid) < 2:
             return None
 
         old = valid[0]
         latest = valid[-1]
-
-        if old <= 0:
-            return None
 
         change = ((latest / old) - 1) * 100
 
@@ -323,7 +328,7 @@ def get_orderbook(exchange, symbol):
 
 
 # ==========================================
-# ABSORPTION - PROXY ONLY
+# ABSORPTION - ESTIMATED PROXY
 # ==========================================
 
 def detect_absorption(exchange, symbol, flow):
@@ -338,8 +343,8 @@ def detect_absorption(exchange, symbol, flow):
             return None
 
         candles = candles[:-1]
-
         recent = candles[-4:]
+
         old_price = float(recent[0][4])
         latest_price = float(recent[-1][4])
 
@@ -353,15 +358,11 @@ def detect_absorption(exchange, symbol, flow):
         sell_ratio = flow["sell_ratio"]
         buy_ratio = flow["buy_ratio"]
 
-        # Potential sell absorption:
-        # Heavy aggressive selling while price holds.
         sell_absorption = (
             sell_ratio >= 0.65
             and price_change >= -0.10
         )
 
-        # Potential buy absorption:
-        # Heavy aggressive buying while price stays weak.
         buy_absorption = (
             buy_ratio >= 0.65
             and price_change <= 0.10
@@ -387,10 +388,9 @@ def calculate_score(data, direction):
     reasons = []
 
     long = direction == "LONG"
-
     expected = "BULLISH" if long else "BEARISH"
 
-    # 1. Multi-timeframe alignment: 15 points
+    # 1. Multi timeframe: 15 points
     trends = [
         data["tf"][tf]["trend"]
         for tf in TIMEFRAMES
@@ -420,12 +420,12 @@ def calculate_score(data, direction):
     elif volume >= 1.2:
         score += 4
 
-    # 3. CVD / Trade flow: 15 points
+    # 3. Trade flow: 15 points
     flow = data["flow"]
 
     pressure = (
-        flow["buy_ratio"]
-        if long else flow["sell_ratio"]
+        flow["buy_ratio"] if long
+        else flow["sell_ratio"]
     )
 
     if pressure >= 0.70:
@@ -438,9 +438,7 @@ def calculate_score(data, direction):
         score += 6
 
     # 4. Open Interest: 15 points
-    oi = data["oi"]
-
-    oi_change = oi["change"]
+    oi_change = data["oi"]["change"]
 
     if oi_change >= 1.0 and pressure >= 0.60:
         score += 15
@@ -478,18 +476,15 @@ def calculate_score(data, direction):
     # 7. Momentum: 10 points
     tf15 = data["tf"]["15m"]
 
-    e9 = tf15["ema9"]
-    e21 = tf15["ema21"]
-
-    if long and e9 > e21:
+    if long and tf15["ema9"] > tf15["ema21"]:
         score += 10
         reasons.append("زخم صاعد")
 
-    elif not long and e9 < e21:
+    elif not long and tf15["ema9"] < tf15["ema21"]:
         score += 10
         reasons.append("زخم هابط")
 
-    # 8. Directional OI and price confirmation: 10
+    # 8. Price and OI confirmation: 10 points
     if (
         long
         and oi_change > 0
@@ -507,12 +502,29 @@ def calculate_score(data, direction):
         reasons.append("توافق الهبوط والعقود المفتوحة")
 
     return score, reasons
+
+
+# ==========================================
+# DIAGNOSTICS
+# ==========================================
+
 def diagnostic_gaps(data, direction):
     gaps = []
-    expected = "BULLISH" if direction == "LONG" else "BEARISH"
 
-    trends = [data["tf"][tf]["trend"] for tf in TIMEFRAMES]
-    aligned = sum(1 for trend in trends if trend == expected)
+    expected = (
+        "BULLISH" if direction == "LONG"
+        else "BEARISH"
+    )
+
+    trends = [
+        data["tf"][tf]["trend"]
+        for tf in TIMEFRAMES
+    ]
+
+    aligned = sum(
+        1 for trend in trends
+        if trend == expected
+    )
 
     if aligned < 2:
         gaps.append("ضعف توافق الأطر الزمنية")
@@ -520,7 +532,11 @@ def diagnostic_gaps(data, direction):
     if data["tf"]["15m"]["volume_ratio"] < 1.2:
         gaps.append("الحجم غير كافٍ")
 
-    pressure = data["flow"]["buy_ratio"] if direction == "LONG" else data["flow"]["sell_ratio"]
+    pressure = (
+        data["flow"]["buy_ratio"]
+        if direction == "LONG"
+        else data["flow"]["sell_ratio"]
+    )
 
     if pressure < 0.55:
         gaps.append("ضعف ضغط الصفقات")
@@ -530,27 +546,44 @@ def diagnostic_gaps(data, direction):
 
     absorption = data["absorption"]
 
-    if direction == "LONG" and not absorption["sell_absorption"]:
+    if (
+        direction == "LONG"
+        and not absorption["sell_absorption"]
+    ):
         gaps.append("لا يوجد امتصاص بيع واضح")
 
-    if direction == "SHORT" and not absorption["buy_absorption"]:
+    if (
+        direction == "SHORT"
+        and not absorption["buy_absorption"]
+    ):
         gaps.append("لا يوجد امتصاص شراء واضح")
 
     book = data["book"]["ratio"]
-    advantage = book if direction == "LONG" else (1 / book if book > 0 else 0)
+
+    advantage = (
+        book if direction == "LONG"
+        else (1 / book if book > 0 else 0)
+    )
 
     if advantage < 1.2:
         gaps.append("دفتر الأوامر لا يدعم الاتجاه")
 
     tf15 = data["tf"]["15m"]
 
-    if direction == "LONG" and tf15["ema9"] <= tf15["ema21"]:
+    if (
+        direction == "LONG"
+        and tf15["ema9"] <= tf15["ema21"]
+    ):
         gaps.append("الزخم الصاعد غير مؤكد")
 
-    if direction == "SHORT" and tf15["ema9"] >= tf15["ema21"]:
+    if (
+        direction == "SHORT"
+        and tf15["ema9"] >= tf15["ema21"]
+    ):
         gaps.append("الزخم الهابط غير مؤكد")
 
     return gaps
+
 
 # ==========================================
 # SYMBOL ANALYSIS
@@ -573,7 +606,7 @@ def analyze_symbol(exchange, symbol):
     flow = get_trade_flow(exchange, symbol)
 
     if flow is None:
-        log(f"{symbol}: MISSING CVD")
+        log(f"{symbol}: MISSING TRADE FLOW")
         return None
 
     oi = get_oi_change(exchange, symbol)
@@ -606,6 +639,80 @@ def analyze_symbol(exchange, symbol):
 
 
 # ==========================================
+# TELEGRAM SIGNAL
+# ==========================================
+
+def build_signal_message(name, symbol, direction, score, data, reasons):
+    return (
+        "🎯 SAYYAD HAMZA X\n"
+        "🐋 WHALE INTELLIGENCE\n"
+        "━━━━━━━━━━━━\n"
+        f"العملة: {symbol}\n"
+        f"المنصة: {name}\n"
+        f"الاتجاه: {direction}\n"
+        f"السعر: {data['price']}\n"
+        f"التقييم: {score}/100\n"
+        "\n"
+        "📊 MULTI TIMEFRAME\n"
+        f"15M: {data['tf']['15m']['trend']}\n"
+        f"1H: {data['tf']['1h']['trend']}\n"
+        f"4H: {data['tf']['4h']['trend']}\n"
+        "\n"
+        "🐋 FLOW\n"
+        f"Buy: {data['flow']['buy_ratio'] * 100:.1f}%\n"
+        f"Sell: {data['flow']['sell_ratio'] * 100:.1f}%\n"
+        f"OI Change: {data['oi']['change']:.2f}%\n"
+        f"Book Ratio: {data['book']['ratio']:.2f}\n"
+        "\n"
+        f"الأسباب: {', '.join(reasons)}\n"
+        "\n"
+        "تنبيه: تدفق الصفقات ليس تتبعاً لمحافظ الحيتان.\n"
+        "الامتصاص تقديري وليس إثباتاً.\n"
+        "لا يوجد تتبع محافظ حيتان في هذه النسخة.\n"
+        "مراقبة فقط - لا تنفيذ صفقات."
+    )
+
+
+# ==========================================
+# RADAR REPORT
+# ==========================================
+
+def send_radar_report(name, direction, diagnostics, analyzed):
+    ranked = sorted(
+        diagnostics[direction],
+        key=lambda item: item["score"],
+        reverse=True
+    )[:10]
+
+    lines = [
+        f"🔎 صياد حمزة X - RADAR {direction}",
+        f"المنصة: {name}",
+        f"العقود المكتملة: {analyzed}",
+        "━━━━━━━━━━━━"
+    ]
+
+    for item in ranked:
+        gaps = (
+            "، ".join(item["gaps"])
+            or "لا توجد فجوات تشخيصية"
+        )
+
+        lines.append(
+            f"\n{item['symbol']} | {item['score']}/100\n"
+            f"السعر: {item['price']}\n"
+            f"النواقص: {gaps}"
+        )
+
+    if ranked:
+        telegram("\n".join(lines))
+    else:
+        telegram(
+            f"🔎 RADAR {direction} - {name}\n"
+            "لا توجد عقود مكتملة البيانات."
+        )
+
+
+# ==========================================
 # EXCHANGE SCANNER
 # ==========================================
 
@@ -618,9 +725,14 @@ def scan_exchange(name, factory):
     analyzed = 0
     signals = 0
 
+    # Diagnostics belong to this exchange scan
+    diagnostics = {
+        "LONG": [],
+        "SHORT": []
+    }
+
     try:
         tickers = exchange.fetch_tickers()
-
         candidates = []
 
         for symbol, market in exchange.markets.items():
@@ -661,7 +773,6 @@ def scan_exchange(name, factory):
             f"SELECTED={len(selected)}"
         )
 
-       
         for _, symbol in selected:
 
             log(f"{name}: ANALYZING {symbol}")
@@ -679,11 +790,15 @@ def scan_exchange(name, factory):
                     data, direction
                 )
 
+                gaps = diagnostic_gaps(
+                    data, direction
+                )
+
                 diagnostics[direction].append({
                     "symbol": symbol,
                     "score": score,
                     "price": data["price"],
-                    "gaps": diagnostic_gaps(data, direction),
+                    "gaps": gaps,
                     "reasons": reasons
                 })
 
@@ -696,96 +811,14 @@ def scan_exchange(name, factory):
                     continue
 
                 signals += 1
- 
 
-            
-
-            
-
-            
-                
-
-            
-
-            
-
-                            
-                    
-                
-
-                
-                    
-                    
-                    
-                    
-                    
-                
-
-            
-                    
-                    
-                
-
-                
-                    
-
-            
-    
-
-
-
-    
-    
-    
-    
-    
-
-                          
-                    
-                    
-                    
-                    
-                    
-                
-                
-
-                
-                    
-                    
-                
-
-                
-                    
-
-                
-
-                message = (
-                    "🎯 SAYYAD HAMZA X\n"
-                    "🐋 WHALE INTELLIGENCE\n"
-                    "━━━━━━━━━━━━\n"
-                    f"العملة: {symbol}\n"
-                    f"المنصة: {name}\n"
-                    f"الاتجاه: {direction}\n"
-                    f"السعر: {data['price']}\n"
-                    f"التقييم: {score}/100\n"
-                    "\n"
-                    "📊 MULTI TIMEFRAME\n"
-                    f"15M: {data['tf']['15m']['trend']}\n"
-                    f"1H: {data['tf']['1h']['trend']}\n"
-                    f"4H: {data['tf']['4h']['trend']}\n"
-                    "\n"
-                    "🐋 FLOW\n"
-                    f"Buy: {data['flow']['buy_ratio']*100:.1f}%\n"
-                    f"Sell: {data['flow']['sell_ratio']*100:.1f}%\n"
-                    f"OI Change: {data['oi']['change']:.2f}%\n"
-                    f"Book Ratio: {data['book']['ratio']:.2f}\n"
-                    "\n"
-                    f"الأسباب: {', '.join(reasons)}\n"
-                    "\n"
-                    "تنبيه: CVD هنا تدفق صفقات حديث، "
-                    "والامتصاص تقديري وليس إثباتاً.\n"
-                    "لا يوجد تتبع محافظ حيتان في هذه النسخة.\n"
-                    "مراقبة فقط - لا تنفيذ صفقات."
+                message = build_signal_message(
+                    name,
+                    symbol,
+                    direction,
+                    score,
+                    data,
+                    reasons
                 )
 
                 telegram(message)
@@ -793,43 +826,24 @@ def scan_exchange(name, factory):
             time.sleep(0.3)
 
     except Exception as e:
-        for direction in ("LONG", "SHORT"):
+        log(f"{name} SCAN ERROR: {e}")
 
     finally:
         try:
             exchange.close()
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"{name} CLOSE ERROR: {e}")
 
-    log(    for direction in ("LONG", "SHORT"):
-        ranked = sorted(
-            diagnostics[direction],
-            key=lambda item: item["score"],
-            reverse=True
-        )[:10]
+    # Send radar reports after scan and cleanup
+    for direction in ("LONG", "SHORT"):
+        send_radar_report(
+            name,
+            direction,
+            diagnostics,
+            analyzed
+        )
 
-        lines = [
-            f"🔎 صياد حمزة X - RADAR {direction}",
-            f"المنصة: {name}",
-            f"العقود المكتملة: {analyzed}",
-            "━━━━━━━━━━━━"
-        ]
-
-        for item in ranked:
-            gaps = "، ".join(item["gaps"]) or "لا توجد فجوات تشخيصية"
-            lines.append(
-                f"\n{item['symbol']} | {item['score']}/100\n"
-                f"السعر: {item['price']}\n"
-                f"النواقص: {gaps}"
-            )
-
-        if ranked:
-            telegram("\n".join(lines))
-        else:
-            telegram(
-                f"🔎 RADAR {direction} - {name}\n"
-                "لا توجد عقود مكتملة البيانات."
-            )
+    log(
         f"{name}: ANALYZED={analyzed} "
         f"SIGNALS={signals}"
     )
@@ -844,12 +858,11 @@ def scan_exchange(name, factory):
 def main():
     log("SAYYAD HAMZA X WHALE INTELLIGENCE STARTED")
     log(f"MIN SCORE: {MIN_SCORE}")
-    log("MODE: MONITORING ONLY")
+    log(f"MAX SYMBOLS PER EXCHANGE: {MAX_SYMBOLS}")
+    log("MODE: MONITORING ONLY - NO TRADE EXECUTION")
 
-    analyzed = 0
-signals = 0
-diagnostics = {"LONG": [], "SHORT": []}
-
+    total_analyzed = 0
+    total_signals = 0
 
     for name, factory in EXCHANGES.items():
 
