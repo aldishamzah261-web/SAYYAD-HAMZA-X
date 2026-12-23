@@ -691,8 +691,8 @@ diagnostics[direction].append({
                     
                     
                     
-                })
-                )
+                
+                
 
                 log(
                     f"{name} {symbol} {direction} "
