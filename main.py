@@ -661,6 +661,7 @@ def scan_exchange(name, factory):
             f"SELECTED={len(selected)}"
         )
 
+       
         for _, symbol in selected:
 
             log(f"{name}: ANALYZING {symbol}")
@@ -674,7 +675,7 @@ def scan_exchange(name, factory):
 
             for direction in ("LONG", "SHORT"):
 
-                            score, reasons = calculate_score(
+                score, reasons = calculate_score(
                     data, direction
                 )
 
@@ -695,6 +696,40 @@ def scan_exchange(name, factory):
                     continue
 
                 signals += 1
+ 
+
+            
+
+            
+
+            
+                
+
+            
+
+            
+
+                            
+                    
+                
+
+                
+                    
+                    
+                    
+                    
+                    
+                
+
+            
+                    
+                    
+                
+
+                
+                    
+
+            
     
 
 
